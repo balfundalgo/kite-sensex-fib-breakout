@@ -5,66 +5,78 @@ The daily flow, for SENSEX, BANK NIFTY or both (setting "index").
 
   start      -> per index: load its instruments (SENSEX: BFO, Bank Nifty: NFO),
                 nearest expiry, spot, candidate strikes
-  ref + 1min -> per index: read the reference candle of the strikes from REST,
-                pick the CE / PE whose close is in range and closest to the target
-  levels     -> Day High / Day Low / Fib per contract from that REST candle
-  trading    -> REST feed delivers every completed 1-min candle (OHLC);
-                WebSocket delivers LTP for crosses, SL, target and P/L
-  risk       -> daily rupee loss lock, daily rupee profit target, breakeven
-                stop, emergency stop
+  ref + 10 s -> per index: read the reference (09:15) candle of the strikes
+                from REST - the ONLY REST candle read of the day - and pick
+                the CE / PE whose close is in range and closest to the target
+  levels     -> Day High = H + sqrt H, Day Low = L - sqrt L (decimals cut),
+                Fib levels 0 .. 10.618
+  trading    -> WebSocket LTP only: crosses, SL, target, breakeven, P/L
+  risk       -> daily rupee loss lock, daily rupee profit target, emergency stop
   15:15      -> square off everything
 
 Every contract is a "side", keyed "SENSEX CE", "SENSEX PE", "BANKNIFTY CE",
 "BANKNIFTY PE". Each is fully independent; P/L, loss lock and profit target
 cover all of them together, across all accounts.
 
-Data split (same as the SENSEX VWAP ladder):
-    REST       all candle OHLC
-    WebSocket  LTP only
-
-v1.6: Bank Nifty and BOTH. Max daily profit (closed + open P/L) squares off
-everything and stops entries. Breakeven: once price covers breakeven_pct of
-entry -> target, the stop moves to the entry price.
-
-v1.5.1: strike selection reads the 09:15 candles themselves. It starts at
-the strike whose current price is nearest 500 and walks strike by strike
-until the 09:15 close crosses 500 (walk_to_target). v1.5.0 only read the 6
-strikes nearest 500 NOW, which is right at 09:16 but wrong after a late
-start (18 Nov 14:37: no CE found, the correct strike was never read).
-
-v1.4.1: Zerodha corrects a candle's close a few seconds after the minute
-ends. Candles, including the reference candles used for strike selection,
-are accepted only after the settle delay. A later correction of the
-reference open/close updates the displayed reference; levels change only if
-the high or low changes.
-
-v1.4: every poll reads the whole session from 09:15:00 (as the VWAP ladder
-does). Any later revision by Zerodha is applied and logged. Every candle
-used is written to logs/candles_<date>.csv for checking.
+v2.0
+  * No candle polling and no candle-colour check: a tick crossing a level
+    enters at once (the 6-9 s wait for the REST candle bought late).
+  * New Day High / Day Low formula and levels (strategy.py).
+  * Restart safety (recovery.py): open trades, the day's P/L and locks are
+    saved continuously and restored; in LIVE they are checked against
+    Zerodha's positions and orders.
+  * Feed watchdog: no tick at all for `stall_alarm_seconds` in market hours
+    -> loud alarm. After a real outage - the WebSocket dropped, or the app /
+    PC was frozen or asleep - crosses restart from the first new price, so a
+    jump across a level during the outage is not bought. A quiet market (no
+    trades, so no ticks) only raises the alarm: a genuine cross on the next
+    tick is still taken. Windows is kept awake while the engine runs.
 """
 
+import sys
 import threading
 import time
+from datetime import time as dtime
 from datetime import timedelta
 
 from kiteconnect import KiteTicker
 
 import broker
 import config
-from broker import OrderRouter, Trade
+import recovery
+from broker import Leg, OrderRouter, Trade
 from logger import candle_row, logger, trade_row
-from restfeed import RestCandleFeed, fetch_closed, fetch_minute
-from strategy import SideStrategy, day_high, day_low, fib_prices, pick_contract, walk_to_target
+from restfeed import fetch_minute
+from strategy import (Position, SideStrategy, day_high, day_low, fib_prices,
+                      pick_contract, walk_to_target)
 
 SIDES = ("CE", "PE")
+MARKET_OPEN = dtime(9, 15)
+MARKET_CLOSE = dtime(15, 30)
 
 
 def _naive_now():
     return config.now_ist().replace(tzinfo=None)
 
 
-def _minute(dt):
-    return dt.replace(second=0, microsecond=0)
+# ----------------------------------------------------------------------
+# keep Windows awake (25 Nov: the PC went quiet from 10:10 to 12:51)
+# ----------------------------------------------------------------------
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def _keep_awake(on: bool) -> None:
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+        flags = _ES_CONTINUOUS | (_ES_SYSTEM_REQUIRED if on else 0)
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        if on:
+            logger.info("Windows sleep blocked while the engine runs")
+    except Exception as e:
+        logger.warning("could not block Windows sleep: %s", e)
 
 
 class IndexData:
@@ -101,11 +113,8 @@ class SideData:
         self.day_low = None
         self.levels = []             # [(level, price)]
         self.ltp = None
-        self.bars = {}               # minute -> REST Candle (today)
-        self.last_bar = None         # most recent REST Candle
         self.strategy = None
         self.trade = None            # open Trade
-        self._fallback_logged = None
 
 
 class Engine:
@@ -121,9 +130,12 @@ class Engine:
         self.squared_off = False
         self.thread = None
         self.kws = None
-        self.feed = None             # RestCandleFeed
         self.feed_live = False
         self.ticks = 0
+        self.last_tick_at = None     # time.time() of the last tick of any contract
+        self.stalled = False         # alarm raised: no tick for stall_alarm_seconds
+        self._feed_gap = False       # WebSocket dropped / app frozen since the last tick
+        self._last_loop = None
         self.index_names = config.active_indices(self.s)
         self.indices = {n: IndexData(n) for n in self.index_names}
         self.sides = {}
@@ -136,7 +148,9 @@ class Engine:
         self.router = None
         self._sub_tokens = []
         self._last_poll = 0.0
-        self.session_start = None
+        self._last_save = 0.0
+        self._saved = None           # today's state file, loaded at start
+        self._restored_keys = set()
 
     # ==================================================================
     # control
@@ -148,11 +162,11 @@ class Engine:
 
     def stop(self):
         self.running = False
-        if self.feed:
-            self.feed.stop()
+        self._save_state(force=True)
         self._close_feed()
         self._set_status("STOPPED")
-        logger.info("Engine stopped. Open positions (if any) are NOT closed by Stop.")
+        logger.info("Engine stopped. Open positions (if any) are NOT closed by Stop; "
+                    "they are picked up again on the next Start today.")
 
     def emergency_stop(self):
         logger.warning("EMERGENCY STOP: entries blocked, closing all strategy positions")
@@ -180,7 +194,10 @@ class Engine:
     # main thread
     # ==================================================================
     def _run(self):
+        awake = bool(self.s.get("keep_awake", True))
         try:
+            if awake:
+                _keep_awake(True)
             self._set_status("STARTING")
             sessions = broker.active_sessions()
             if not sessions:
@@ -190,42 +207,45 @@ class Engine:
                         self.s["mode"], " + ".join(self.index_names), self.data.name,
                         self.data.user_id,
                         ", ".join(f"{x.name} x{x.lots} lot" for x in sessions))
-            logger.info("Candles: REST historical API only | WebSocket: LTP for "
-                        "crosses, stop-loss, target and P/L")
+            logger.info("Data: REST once for the reference candle, then WebSocket LTP only "
+                        "(entries on the cross, no candle check)")
             be = float(self.s.get("breakeven_pct", 0) or 0)
             mp = float(self.s.get("max_daily_profit", 0) or 0)
+            ml = float(self.s.get("max_daily_loss", 0) or 0)
             logger.info("Breakeven: %s | Max daily profit: %s | Max daily loss: %s",
                         f"SL to entry at {be:g}% of the way to target" if be > 0 else "off",
-                        f"{mp:,.0f}" if mp > 0 else "off",
-                        f"{float(self.s.get('max_daily_loss', 0)):,.0f}"
-                        if float(self.s.get("max_daily_loss", 0)) > 0 else "off")
+                        f"{mp:,.0f}" if mp > 0 else "off", f"{ml:,.0f}" if ml > 0 else "off")
+
+            self._load_saved_state()
 
             for ix in self.indices.values():
                 self._load_instruments(ix)
                 ix.ref_start = config.today_at(
                     config.index_setting(self.s, ix.name, "ref_candle_time")).replace(tzinfo=None)
 
-            # one REST session for every leg, from the earliest reference candle
-            self.session_start = min(ix.ref_start for ix in self.indices.values())
             sq = config.today_at(self.s["squareoff_time"]).replace(tzinfo=None)
             if _naive_now() >= sq:
+                if self._saved and any(t.get("status") != "CLOSED"
+                                       for t in self._saved.get("trades", [])):
+                    logger.error("Started after square-off with trades still open in today's "
+                                 "state file. CHECK AND CLOSE POSITIONS AT ZERODHA MANUALLY.")
                 raise RuntimeError(f"Started after square-off time {self.s['squareoff_time']}; nothing to do today.")
 
             self.router = OrderRouter(self.s, self._on_trade_closed)
-            settle = float(self.s.get("candle_settle_seconds", 6))
+            settle = float(self.s.get("ref_settle_seconds", 10))
 
             # each index starts trading as soon as its own reference candle is in
             for ix in sorted(self.indices.values(), key=lambda x: x.ref_start):
-                ref_end = ix.ref_start + timedelta(minutes=1)
-                if _naive_now() < ref_end:
-                    if not self.feed:
-                        self._set_status(f"WAITING {ref_end.strftime('%H:%M')}")
-                    logger.info("%s: waiting for the %s candle to close (selection at %s)",
-                                ix.label, ix.ref_start.strftime("%H:%M"), ref_end.strftime("%H:%M"))
-                self._wait_until(ref_end + timedelta(seconds=settle + 1), quiet=bool(self.feed))
+                ready = ix.ref_start + timedelta(minutes=1, seconds=settle)
+                if _naive_now() < ready:
+                    if not self._sub_tokens:
+                        self._set_status(f"WAITING {ready.strftime('%H:%M:%S')}")
+                    logger.info("%s: reference candle %s is read at %s", ix.label,
+                                ix.ref_start.strftime("%H:%M"), ready.strftime("%H:%M:%S"))
+                self._wait_until(ready, quiet=bool(self._sub_tokens))
                 if not self.running:
                     return
-                if not self.feed:
+                if not self._sub_tokens:
                     self._set_status("SELECTING")
                 picked = 0
                 for side in SIDES:
@@ -239,11 +259,15 @@ class Engine:
                                  ix.ref_start.strftime("%H:%M"), ix.label)
                     continue
                 ix.selected = True
-                self._go_live(ix)
+                self._restore(ix)
+                self._subscribe([sd.token for sd in self.sides.values()
+                                 if sd.index == ix.name and sd.token])
+                self._last_loop = None           # selection takes a while; not a freeze
                 self._set_status("TRADING")
 
             if not any(ix.selected for ix in self.indices.values()):
                 raise RuntimeError("No contract selected for any index.")
+            self._report_unmatched()
 
             while self.running:
                 now = _naive_now()
@@ -253,9 +277,7 @@ class Engine:
                         self.squared_off = True
                         self._close_all("SQUAREOFF")
                     self._set_status("SQUARED OFF")
-                self._risk_check()
-                self._check_pending(now)
-                self._poll_stops()
+                self._housekeeping()
                 self._emit()
                 time.sleep(0.5)
         except Exception as e:
@@ -263,7 +285,22 @@ class Engine:
             self._set_status("ERROR")
             self.running = False
         finally:
+            self._save_state(force=True)
+            if awake:
+                _keep_awake(False)
             self._emit()
+
+    def _housekeeping(self):
+        now = time.time()
+        if self._last_loop is not None and now - self._last_loop > 15:
+            logger.error("The app did not run for %.0f s (PC asleep or frozen?). Crosses "
+                         "restart from the next price.", now - self._last_loop)
+            self._feed_gap = True
+        self._last_loop = now
+        self._risk_check()
+        self._watchdog()
+        self._poll_stops()
+        self._save_state()
 
     def _poll_stops(self):
         if self.s["mode"] == "LIVE" and self.router and time.time() - self._last_poll > 2:
@@ -307,7 +344,7 @@ class Engine:
     def _ref_candle(self, token, ref_start):
         """The reference candle from REST, or None if not published yet."""
         try:
-            return fetch_minute(self.data.kite, token, ref_start)
+            return fetch_minute(self.data.kite, token, ref_start, _naive_now())
         except Exception as e:
             logger.warning("historical_data %s: %s", token, e)
         return None
@@ -317,8 +354,7 @@ class Engine:
         Choose on the reference-candle close, read from REST. Start at the
         strike whose current LTP is nearest the target and walk strike by
         strike until the close crosses the target (walk_to_target), so a late
-        start finds the same contract as an on-time start. A strike whose
-        candle is not published yet is retried a few times.
+        start finds the same contract as an on-time start.
         """
         kite = self.data.kite
         key = f"{ix.name} {side}"
@@ -376,155 +412,192 @@ class Engine:
         sd.token = row["instrument_token"]
         sd.lot_size = ix.lot_size
         sd.tick_size = ix.tick_size
-        sd.bars = {ref.minute: ref}
-        sd.last_bar = ref
-        self._apply_ref(sd, ref)
-        self._candle_log(sd, ref, "REFERENCE")
-
-    def _apply_ref(self, sd, ref):
-        """Levels from the reference candle. Also used if Zerodha revises that
-        candle before this side has traded."""
         sd.ref = ref
         sd.day_high = day_high(ref.high)
         sd.day_low = day_low(ref.low)
         sd.levels = fib_prices(sd.day_high, sd.day_low)
-        prev_ltp = sd.strategy.prev_ltp if sd.strategy else None
         sd.strategy = SideStrategy(sd.key, sd.levels, float(self.s["sl_points"]), sd.tick_size)
-        sd.strategy.prev_ltp = prev_ltp
-        logger.info("%s %s | %s O %.2f H %.2f L %.2f C %.2f | Day High %.2f Day Low %.2f",
+        logger.info("%s %s | %s O %.2f H %.2f L %.2f C %.2f | Day High %.0f Day Low %.0f",
                     sd.key, sd.symbol, ref.minute.strftime("%H:%M"), ref.open, ref.high,
                     ref.low, ref.close, sd.day_high, sd.day_low)
         logger.info("%s levels: %s", sd.key,
                     "  ".join(f"{lvl:g}={p:.2f}" for lvl, p in sd.levels))
-
-    def _candle_log(self, sd, c, event, lag=None, previous=None):
         candle_row({
-            "side": sd.key, "symbol": sd.symbol, "minute": c.minute.strftime("%H:%M"),
-            "open": f"{c.open:.2f}", "high": f"{c.high:.2f}", "low": f"{c.low:.2f}",
-            "close": f"{c.close:.2f}", "colour": "GREEN" if c.green else "red",
-            "event": event, "lag_s": f"{lag:.1f}" if lag is not None else "",
-            "previous": (f"O {previous.open:.2f} H {previous.high:.2f} "
-                         f"L {previous.low:.2f} C {previous.close:.2f}") if previous else "",
+            "side": sd.key, "symbol": sd.symbol, "minute": ref.minute.strftime("%H:%M"),
+            "open": f"{ref.open:.2f}", "high": f"{ref.high:.2f}", "low": f"{ref.low:.2f}",
+            "close": f"{ref.close:.2f}", "colour": "GREEN" if ref.green else "red",
+            "event": "REFERENCE", "lag_s": "", "previous": "",
         })
 
     # ==================================================================
-    # REST candles + WebSocket for one index
+    # restart safety
     # ==================================================================
-    def _go_live(self, ix: IndexData):
-        """Start (or extend) the REST candle feed and the WebSocket with this
-        index's selected contracts."""
-        sds = [sd for sd in self.sides.values() if sd.index == ix.name and sd.token]
-        settle = float(self.s.get("candle_settle_seconds", 6))
-        if self.feed is None:
-            self.feed = RestCandleFeed(
-                self.data.kite, {}, self.session_start, on_bar=self._on_rest_bar,
-                on_revise=self._on_rest_revise, now_fn=_naive_now,
-                poll=float(self.s.get("rest_poll_seconds", 2.0)), settle=settle)
-            started = False
-        else:
-            started = True
-        for sd in sds:
-            self.feed.add_leg(sd.key, sd.token)
-            self.feed.remember(sd.key, sd.ref)
-            # Late start: load every settled candle since the session start
-            # BEFORE trading, so the colour check never uses a stale candle.
-            if _naive_now() > ix.ref_start + timedelta(minutes=2):
-                try:
-                    hist = fetch_closed(self.data.kite, sd.token, self.session_start, _naive_now())
-                    n = 0
-                    with self.lock:
-                        for c in hist:
-                            if c.minute > ix.ref_start:
-                                sd.bars[c.minute] = c
-                                sd.last_bar = c
-                                self.feed.remember(sd.key, c)
-                                n += 1
-                    logger.info("[%s] backfilled %d REST candles since %s", sd.key, n,
-                                ix.ref_start.strftime("%H:%M"))
-                except Exception as e:
-                    logger.error("[%s] backfill failed: %s", sd.key, e)
-        if not started:
-            self.feed.start()
-        self._subscribe([sd.token for sd in sds])
-
-    def _on_rest_bar(self, key, c, lag, replay):
-        with self.lock:
-            sd = self.sides[key]
-            sd.bars[c.minute] = c
-            if sd.last_bar is None or c.minute > sd.last_bar.minute:
-                sd.last_bar = c
-            if not replay:
-                logger.info("[%s] %s O %.2f H %.2f L %.2f C %.2f %s  (+%.1fs)",
-                            key, c.minute.strftime("%H:%M"), c.open, c.high, c.low, c.close,
-                            "GREEN" if c.green else "red", lag)
-                self._candle_log(sd, c, "NEW", lag)
-            self._resolve(sd, _naive_now())
-
-    def _on_rest_revise(self, key, old, new, age):
-        with self.lock:
-            sd = self.sides[key]
-            sd.bars[new.minute] = new
-            if sd.last_bar is not None and sd.last_bar.minute == new.minute:
-                sd.last_bar = new
-            flip = old.green != new.green
-            logger.warning("[%s] %s candle REVISED by Zerodha %.0fs after close: "
-                           "O %.2f H %.2f L %.2f C %.2f -> O %.2f H %.2f L %.2f C %.2f%s",
-                           key, new.minute.strftime("%H:%M"), age,
-                           old.open, old.high, old.low, old.close,
-                           new.open, new.high, new.low, new.close,
-                           "  (COLOUR CHANGED)" if flip else "")
-            self._candle_log(sd, new, "REVISED", age, previous=old)
-            if sd.ref is not None and new.minute == sd.ref.minute:
-                if new.high == sd.ref.high and new.low == sd.ref.low:
-                    # open/close only: levels come from H/L, so nothing to
-                    # recompute - just show the corrected candle
-                    sd.ref = new
-                    logger.info("[%s] reference open/close corrected; high/low unchanged, "
-                                "levels unaffected", key)
-                    return
-                traded = any(t.side == key for t in self.trades)
-                if not traded and sd.strategy and sd.strategy.position is None:
-                    logger.warning("[%s] reference high/low revised before any trade: "
-                                   "recomputing Day High / Day Low / levels", key)
-                    self._apply_ref(sd, new)
-                else:
-                    logger.warning("[%s] reference high/low revised after trading started; "
-                                   "levels kept as they were", key)
-
-    def prev_green(self, sd, now):
-        """Colour of the 1-min candle before `now`'s minute, from REST.
-        None while that candle has not arrived yet. If it still has not
-        arrived after bar_grace seconds (no trades in that minute), the
-        latest REST candle before this minute is used."""
-        m = _minute(now)
-        c = sd.bars.get(m - timedelta(minutes=1))
-        if c is not None:
-            return c.green
-        grace = float(self.s.get("bar_grace_seconds", 15))
-        if (now - m).total_seconds() >= grace:
-            # only a recent candle may stand in (no trades last minute);
-            # never something from minutes or hours ago
-            older = [k for k in sd.bars if m - timedelta(minutes=3) <= k < m]
-            if older:
-                if sd._fallback_logged != m:
-                    sd._fallback_logged = m
-                    logger.warning("[%s] no REST candle for %s after %.0fs; using %s",
-                                   sd.key, (m - timedelta(minutes=1)).strftime("%H:%M"),
-                                   grace, max(older).strftime("%H:%M"))
-                return sd.bars[max(older)].green
-        return None
-
-    def _resolve(self, sd, now):
-        if sd.strategy is None or sd.strategy.pending is None:
+    def _load_saved_state(self):
+        st = recovery.load_state()
+        if not st:
             return
-        acts = sd.strategy.resolve_pending(self.prev_green(sd, now), sd.ltp,
-                                           self._entries_allowed(), _minute(now))
-        self._apply(sd, acts, sd.ltp, now)
-
-    def _check_pending(self, now):
+        if st.get("mode") != self.s["mode"]:
+            logger.warning("Today's saved state is from %s mode; running %s - not restored",
+                           st.get("mode"), self.s["mode"])
+            return
+        self._saved = st
+        closed = [recovery.trade_from_dict(d) for d in st.get("trades", [])
+                  if d.get("status") == "CLOSED"]
         with self.lock:
+            self.trades.extend(closed)
+            self.trade_seq = max([int(st.get("trade_seq", 0))] + [t.id for t in closed])
+            self.locked = bool(st.get("locked"))
+            self.profit_locked = bool(st.get("profit_locked"))
+        r = sum(t.pnl(None) for t in closed)
+        logger.info("Restored today's state: %d closed trade(s), realised P/L %+.2f%s%s",
+                    len(closed), r, " | LOSS LOCK on" if self.locked else "",
+                    " | PROFIT TARGET reached" if self.profit_locked else "")
+
+    def _restore(self, ix: IndexData):
+        """Bring back this index's open trades and level-1 flags."""
+        st = self._saved or {}
+        saved_sides = st.get("sides", {})
+        open_saved = [d for d in st.get("trades", []) if d.get("status") != "CLOSED"]
+        for sd in self.sides.values():
+            if sd.index != ix.name or sd.strategy is None:
+                continue
+            info = saved_sides.get(sd.key, {})
+            flag = info.get("symbol") == sd.symbol and bool(info.get("first_level_traded"))
+            trade = None
+            for d in open_saved:
+                if d.get("side") == sd.key and d.get("symbol") == sd.symbol:
+                    trade = recovery.trade_from_dict(d)
+                    self._restored_keys.add(sd.key)
+                    break
+            pos = None
+            if trade is not None:
+                trade.status = "OPEN"
+                pos = Position(level=trade.level, level_price=trade.level_price, sl=trade.sl,
+                               target_level=trade.target_level, target_price=trade.target_price,
+                               breakeven=trade.breakeven)
+                with self.lock:
+                    self.trades.append(trade)
+                    sd.trade = trade
+                logger.warning("%s RESTORED open trade #%d %s: level %g, entry %.2f, SL %.2f, "
+                               "target %s", sd.key, trade.id, trade.symbol, trade.level,
+                               trade.entry_price, trade.sl,
+                               f"{trade.target_price:.2f}" if trade.target_price else "NONE")
+            sd.strategy.restore(pos, flag)
+            if flag:
+                logger.info("%s: 0.5 already traded today - level 1 stays off", sd.key)
+        if self.s["mode"] == "LIVE":
+            self._reconcile_live(ix)
+
+    def _report_unmatched(self):
+        st = self._saved or {}
+        for d in st.get("trades", []):
+            if d.get("status") != "CLOSED" and d.get("side") not in self._restored_keys:
+                logger.error("Saved open trade #%s %s %s is not the contract chosen now; it is "
+                             "NOT managed. CHECK THIS POSITION AT ZERODHA.",
+                             d.get("id"), d.get("side"), d.get("symbol"))
+
+    def _reconcile_live(self, ix: IndexData):
+        """LIVE: check restored trades against Zerodha, adopt unknown positions."""
+        for sess in broker.active_sessions():
+            try:
+                pos = recovery.broker_positions(sess.kite)
+                orders = sess.kite.orders() or []
+            except Exception as e:
+                logger.error("%s: could not read positions/orders (%s) - check positions "
+                             "at Zerodha", sess.name, e)
+                continue
             for sd in self.sides.values():
-                self._resolve(sd, now)
+                if sd.index != ix.name or not sd.symbol:
+                    continue
+                held = pos.get(sd.symbol, {}).get("qty", 0)
+                t = sd.trade
+                leg = next((l for l in t.legs if l.account == sess.name), None) if t else None
+                if leg is not None and not leg.failed and not leg.closed:
+                    if held <= 0:
+                        px = recovery.last_sell_fill(orders, sd.symbol) or t.sl
+                        leg.exit_price = px
+                        leg.closed = True
+                        logger.warning("%s %s: position closed at Zerodha while the app was off "
+                                       "(exit %.2f)", sess.name, sd.symbol, px)
+                        continue
+                    if held != leg.qty:
+                        logger.warning("%s %s: Zerodha holds %d, saved %d - using %d",
+                                       sess.name, sd.symbol, held, leg.qty, held)
+                        leg.qty = held
+                    if recovery.stop_status(orders, leg.sl_order_id) not in recovery.STOP_LIVE_STATES:
+                        leg.sl_order_id = recovery.open_stop(orders, sd.symbol)
+                        if leg.sl_order_id is None:
+                            logger.warning("%s %s: no live stop at Zerodha - placing one",
+                                           sess.name, sd.symbol)
+                            self.router.move_sl(t, "RESTORE")
+                elif t is None and held > 0:
+                    self._adopt(sd, sess, pos[sd.symbol], orders)
+            for sym, p in pos.items():
+                if p["qty"] > 0 and sym.startswith(ix.inst_name) and not any(
+                        sd.symbol == sym for sd in self.sides.values()):
+                    logger.error("%s holds %d %s, which is not a contract chosen today. "
+                                 "It is NOT managed - check it at Zerodha.", sess.name, p["qty"], sym)
+        for sd in self.sides.values():
+            t = sd.trade
+            if sd.index == ix.name and t is not None and t.legs and t.all_legs_closed:
+                with self.lock:
+                    sd.strategy.position = None
+                    sd.trade = None
+                    t.reason = "CLOSED WHILE APP WAS OFF"
+                    t.exit_time = _naive_now().strftime("%H:%M:%S")
+                    self.router._finish(t)
+
+    def _adopt(self, sd, sess, p, orders):
+        """A position in the chosen contract with no saved trade: manage it."""
+        st = sd.strategy
+        lvl, lp = recovery.level_for_price(sd.levels, st.tradable, p["avg"])
+        if lvl is None:
+            return
+        with self.lock:
+            if sd.trade is None:
+                pos = st._open(lvl, lp)
+                self.trade_seq += 1
+                t = Trade(id=self.trade_seq, side=sd.key, symbol=sd.symbol, level=lvl,
+                          level_price=lp, sl=pos.sl, target_level=pos.target_level,
+                          target_price=pos.target_price,
+                          entry_time=_naive_now().strftime("%H:%M:%S"), signal_price=p["avg"],
+                          exchange=sd.exchange, lot_size=sd.lot_size, tick=sd.tick_size)
+                self.trades.append(t)
+                sd.trade = t
+            t = sd.trade
+            leg = Leg(account=sess.name, qty=p["qty"], entry_price=p["avg"],
+                      sl_order_id=recovery.open_stop(orders, sd.symbol))
+            t.legs.append(leg)
+        logger.warning("%s ADOPTED %s x%d @ %.2f from Zerodha (no saved trade): level %g, "
+                       "SL %.2f, target %s", sd.key, sd.symbol, p["qty"], p["avg"], lvl,
+                       t.sl, f"{t.target_price:.2f}" if t.target_price else "NONE")
+        if leg.sl_order_id is None:
+            self.router.move_sl(t, "ADOPT")
+
+    def _state(self) -> dict:
+        with self.lock:
+            return {
+                "date": config.now_ist().strftime("%Y-%m-%d"),
+                "saved_at": config.now_ist().strftime("%H:%M:%S"),
+                "version": config.APP_VERSION,
+                "mode": self.s["mode"],
+                "trade_seq": self.trade_seq,
+                "locked": self.locked,
+                "profit_locked": self.profit_locked,
+                "sides": {k: {"symbol": sd.symbol,
+                              "first_level_traded": bool(sd.strategy and
+                                                         sd.strategy.first_level_traded)}
+                          for k, sd in self.sides.items() if sd.symbol},
+                "trades": [recovery.trade_to_dict(t) for t in self.trades],
+            }
+
+    def _save_state(self, force=False):
+        if not force and time.time() - self._last_save < 2:
+            return
+        if not any(sd.symbol for sd in self.sides.values()):
+            return                                # nothing chosen yet: keep any earlier file
+        self._last_save = time.time()
+        recovery.save_state(self._state())
 
     # ==================================================================
     # WebSocket (LTP only)
@@ -534,6 +607,8 @@ class Engine:
         if not tokens:
             return
         self._sub_tokens.extend(tokens)
+        if self.last_tick_at is None:
+            self.last_tick_at = time.time()      # watchdog baseline: ticks expected from now
         if self.kws is None:
             self._connect_feed()
             return
@@ -558,18 +633,20 @@ class Engine:
 
         def on_close(ws, code, reason):
             self.feed_live = False
+            self._feed_gap = True
             if self.running:
                 logger.warning("WebSocket closed: %s %s", code, reason)
 
         def on_error(ws, code, reason):
             self.feed_live = False
+            self._feed_gap = True
             logger.warning("WebSocket error: %s %s", code, reason)
 
         def on_reconnect(ws, n):
             logger.warning("WebSocket reconnecting, attempt %d", n)
 
         def on_noreconnect(ws):
-            logger.error("WebSocket could not reconnect")
+            logger.error("WebSocket could not reconnect - NO PRICES. Restart the engine.")
 
         self.kws.on_connect = on_connect
         self.kws.on_ticks = lambda ws, ticks: self._on_ticks(ticks)
@@ -589,8 +666,20 @@ class Engine:
         self.feed_live = False
 
     def _on_ticks(self, ticks):
-        now = _naive_now()
         with self.lock:
+            gap = time.time() - (self.last_tick_at or time.time())
+            if self._feed_gap:
+                self._feed_gap = False
+                for sd in self.sides.values():
+                    if sd.strategy is not None:
+                        sd.strategy.reset_cross()
+                logger.warning("Prices resumed after a disconnect / freeze (%.0f s since the last "
+                               "tick). Crosses restart from the current price; nothing is bought "
+                               "on the jump.", gap)
+            if self.stalled:
+                self.stalled = False
+                logger.warning("Prices are back after %.0f s without ticks.", gap)
+            self.last_tick_at = time.time()
             for t in ticks:
                 self.ticks += 1
                 ltp = t.get("last_price")
@@ -599,7 +688,27 @@ class Engine:
                 for sd in self.sides.values():
                     if sd.token == t["instrument_token"] and sd.strategy is not None:
                         sd.ltp = ltp
-                        self._step(sd, ltp, now)
+                        self._step(sd, ltp)
+
+    def _watchdog(self):
+        """No tick at all for stall_alarm_seconds while the market is open -> alarm."""
+        if not self._sub_tokens or self.squared_off:
+            return
+        now = _naive_now().time()
+        if not (MARKET_OPEN <= now <= MARKET_CLOSE):
+            return
+        limit = float(config.SETTINGS.get("stall_alarm_seconds",
+                                          self.s.get("stall_alarm_seconds", 30)) or 0)
+        if limit <= 0 or self.last_tick_at is None:
+            return                                # off, or first tick not in yet
+        quiet = time.time() - self.last_tick_at
+        if quiet >= limit and not self.stalled:
+            with self.lock:
+                self.stalled = True
+            logger.error("NO PRICES FOR %.0f s (WebSocket %s). While no prices arrive, SL / "
+                         "target / entries cannot act. If the market is active, check the "
+                         "internet connection and that the PC is awake.",
+                         quiet, "connected" if self.feed_live else "DISCONNECTED")
 
     # ==================================================================
     # trading
@@ -608,10 +717,9 @@ class Engine:
         return self.running and not (self.halted or self.locked or self.profit_locked
                                      or self.squared_off)
 
-    def _step(self, sd, ltp, now):
-        acts = sd.strategy.on_tick(ltp, self.prev_green(sd, now), self._entries_allowed(),
-                                   _minute(now))
-        self._apply(sd, acts, ltp, now)
+    def _step(self, sd, ltp):
+        acts = sd.strategy.on_tick(ltp, self._entries_allowed())
+        self._apply(sd, acts, ltp)
         self._breakeven(sd, ltp)
 
     def _breakeven(self, sd, ltp):
@@ -623,12 +731,14 @@ class Engine:
         if act is None:
             return
         t.sl = act["sl"]
+        t.breakeven = True
         logger.info("%s BREAKEVEN %s: LTP %.2f covered %g%% of %.2f -> %.2f; SL %.2f -> %.2f (entry)",
                     sd.key, sd.symbol, ltp, pct, act["entry"], sd.strategy.position.target_price,
                     act["old_sl"], act["sl"])
         self.router.move_sl(t, "BREAKEVEN")
 
-    def _apply(self, sd, actions, ltp, now):
+    def _apply(self, sd, actions, ltp):
+        now = _naive_now()
         for a in actions:
             k = a["kind"]
             if k == "ENTER":
@@ -637,12 +747,6 @@ class Engine:
                 self._close_trade(sd, a["reason"], ltp, now)
             elif k == "ROLL":
                 self._roll_trade(sd, a["position"], ltp, now)
-            elif k == "PENDING":
-                logger.info("%s cross of %g @ %.2f: waiting for the %s REST candle to confirm green",
-                            sd.key, a["level"], a["price"],
-                            (_minute(now) - timedelta(minutes=1)).strftime("%H:%M"))
-            elif k == "SKIP":
-                logger.info("%s cross of %g skipped: %s", sd.key, a["level"], a["reason"])
 
     def _new_trade(self, sd, pos, ltp, now):
         self.trade_seq += 1
@@ -662,7 +766,10 @@ class Engine:
         sd.trade = t
         logger.info("%s BUY %s @ %.2f | break %g (%.2f) | SL %.2f | target %s",
                     sd.key, sd.symbol, ltp, pos.level, pos.level_price, pos.sl, self._tgt(pos))
+        if pos.level == config.FIRST_LEVEL:
+            logger.info("%s: 0.5 traded - level 1 is off for the rest of the day", sd.key)
         self.router.enter(t, ltp)
+        self._last_save = 0
 
     def _close_trade(self, sd, reason, ltp, now):
         t = sd.trade
@@ -693,12 +800,11 @@ class Engine:
             new = self._new_trade(sd, pos, ltp, now)
             sd.trade = new
             self.router.roll_hold(old, new, ltp)
+            self._last_save = 0
 
     def _close_all(self, reason):
         now = _naive_now()
         for sd in self.sides.values():
-            if sd.strategy is not None:
-                sd.strategy.pending = None
             if sd.strategy is not None and sd.trade is not None:
                 sd.strategy.force_exit(reason, sd.ltp or 0)
                 self._close_trade(sd, reason, sd.ltp or sd.trade.signal_price, now)
@@ -728,6 +834,7 @@ class Engine:
             "reason": t.reason, "qty": t.qty, "pnl": f"{pnl:.2f}", "mode": self.s["mode"],
         })
         logger.info("Trade #%d %s %s closed (%s) P/L %+.2f", t.id, t.side, t.symbol, t.reason, pnl)
+        self._last_save = 0                      # save the state on the next loop
 
     # ==================================================================
     # risk
@@ -735,7 +842,8 @@ class Engine:
     def day_pnl(self):
         realized = unrealized = 0.0
         for t in self.trades:
-            ltp = self.sides[t.side].ltp
+            sd = self.sides.get(t.side)
+            ltp = sd.ltp if sd else None
             if t.status == "CLOSED":
                 realized += t.pnl(None)
             else:
@@ -775,9 +883,7 @@ class Engine:
         while self.running and _naive_now() < dt:
             if quiet:
                 # other indices are already trading while this one waits
-                self._risk_check()
-                self._check_pending(_naive_now())
-                self._poll_stops()
+                self._housekeeping()
             self._emit()
             time.sleep(0.25)
 
@@ -793,32 +899,23 @@ class Engine:
 
     def snapshot(self):
         with self.lock:
-            now = _naive_now()
             r, u = self.day_pnl()
             sides = {}
             for key, sd in self.sides.items():
                 st = sd.strategy
                 pos = st.position if st else None
-                pend = st.pending if st else None
-                pg = self.prev_green(sd, now) if st else None
                 if pos:
                     state = "IN TRADE"
-                elif pend:
-                    state = f"PENDING {pend.level:g}"
                 elif st:
                     state = "WATCHING"
                 else:
                     state = "—"
-                lb = sd.last_bar
                 sides[key] = {
                     "index": sd.index, "side": sd.side,
                     "symbol": sd.symbol, "ltp": sd.ltp, "ref": sd.ref,
                     "day_high": sd.day_high, "day_low": sd.day_low, "levels": sd.levels,
                     "state": state,
-                    "prev_candle": (None if not st else
-                                    "waiting" if pg is None else "GREEN" if pg else "RED"),
-                    "last_bar": (f"{lb.minute.strftime('%H:%M')}  O {lb.open:.2f} H {lb.high:.2f} "
-                                 f"L {lb.low:.2f} C {lb.close:.2f}" if lb else None),
+                    "first_level_traded": bool(st and st.first_level_traded),
                     "pos_level": pos.level if pos else None,
                     "entry": sd.trade.entry_price if sd.trade else None,
                     "sl": pos.sl if pos else None,
@@ -827,13 +924,16 @@ class Engine:
                     "target_level": pos.target_level if pos else None,
                     "pnl": sd.trade.pnl(sd.ltp) if sd.trade else None,
                 }
-            trades = [{
-                "id": t.id, "side": t.side, "symbol": t.symbol, "level": t.level,
-                "entry_time": t.entry_time, "entry": t.entry_price, "sl": t.sl,
-                "target": t.target_price, "exit_time": t.exit_time, "exit": t.exit_price,
-                "reason": t.reason, "qty": t.qty, "status": t.status,
-                "pnl": t.pnl(self.sides[t.side].ltp),
-            } for t in self.trades]
+            trades = []
+            for t in self.trades:
+                sd = self.sides.get(t.side)
+                trades.append({
+                    "id": t.id, "side": t.side, "symbol": t.symbol, "level": t.level,
+                    "entry_time": t.entry_time, "entry": t.entry_price, "sl": t.sl,
+                    "target": t.target_price, "exit_time": t.exit_time, "exit": t.exit_price,
+                    "reason": t.reason, "qty": t.qty, "status": t.status,
+                    "pnl": t.pnl(sd.ltp if sd else None),
+                })
             idx = {n: {"label": ix.label, "expiry": ix.expiry, "lot_size": ix.lot_size,
                        "spot": ix.spot} for n, ix in self.indices.items()}
             if self.locked:
@@ -842,14 +942,15 @@ class Engine:
                 status = "PROFIT DONE"
             else:
                 status = self.status
+            quiet = (time.time() - self.last_tick_at) if self.last_tick_at else None
             return {
                 "status": status,
                 "mode": self.s["mode"], "halted": self.halted, "locked": self.locked,
                 "profit_locked": self.profit_locked,
-                "feed": self.feed_live, "ticks": self.ticks, "indices": idx,
+                "feed": self.feed_live, "ticks": self.ticks, "stalled": self.stalled,
+                "quiet_s": quiet, "indices": idx,
                 "realized": r, "unrealized": u, "pnl": r + u,
                 "max_loss": float(config.SETTINGS.get("max_daily_loss", 0) or 0),
                 "max_profit": float(config.SETTINGS.get("max_daily_profit", 0) or 0),
-                "rest": self.feed.health() if self.feed else None,
                 "sides": sides, "trades": trades,
             }

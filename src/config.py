@@ -15,7 +15,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 APP_NAME = "SENSEX Fib Breakout"
-APP_VERSION = "1.6.0"
+APP_VERSION = "2.0.0"
 BROKER = "Zerodha"
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -41,10 +41,12 @@ LOG_DIR.mkdir(exist_ok=True)
 # ----------------------------------------------------------------------
 # strategy constants (from the spec — not user-editable)
 # ----------------------------------------------------------------------
-FIB_LEVELS = [0.0, 0.2, 0.5, 0.8, 1.0, 1.309, 1.618,
-              2.118, 2.618, 3.118, 3.618, 4.118, 4.618]
+# v2.0: Day High = H + sqrt(H), Day Low = L - sqrt(L), decimals cut off
+FIB_LEVELS = [0.0, 0.5, 1.0, 1.618, 2.618, 3.618, 4.618,
+              5.618, 6.618, 7.618, 8.618, 9.618, 10.618]
 MIN_TRADE_LEVEL = 0.5          # NO TRADE BELOW 0.5
-HL_ADJUSTMENT = 1000.0         # +1000 before the formulas, -1000 after
+FIRST_LEVEL = 0.5              # once a trade is taken here today ...
+BACKUP_LEVEL = 1.0             # ... this level is off for the rest of the day
 
 
 # ----------------------------------------------------------------------
@@ -101,12 +103,11 @@ DEFAULT_SETTINGS = {
     "ref_candle_time": "09:15",      # the 1-minute reference candle
     "squareoff_time": "15:15",
 
-    # candles (REST only) — WebSocket is LTP only
-    "rest_poll_seconds": 2.0,        # how often the full session (09:15 -> now) is re-read
-    "bar_grace_seconds": 15.0,       # no candle for the previous minute after this -> use the last one
-    "candle_settle_seconds": 6.0,    # accept a candle only this long after its minute closes
-                                     # (18 Nov test: Zerodha's candle final by +6 s at the latest;
-                                     #  any later correction is still caught and applied)
+    # data: REST once for the reference candle, then WebSocket only
+    "ref_settle_seconds": 10.0,      # read the reference candle this long after it closes
+                                     # (Zerodha's candle is final ~6-8 s after the minute)
+    "stall_alarm_seconds": 30.0,     # no tick at all for this long in market hours -> alarm
+    "keep_awake": True,              # stop Windows sleeping while the engine runs
 
     # risk / orders
     "sl_points": 10.0,               # SL measured from the broken level
@@ -121,7 +122,7 @@ DEFAULT_SETTINGS = {
                                      # When reached: everything squared off, no new entries
     "breakeven_pct": 30.0,           # move SL to entry once price has covered this % of
                                      # entry -> target (500 entry, 600 target, 30 -> at 530);
-                                     # 0 = off. Not used on 4.618 (no target)
+                                     # 0 = off. Not used on 10.618 (no target)
 
     # login callback
     "redirect_host": "127.0.0.1",
@@ -130,7 +131,7 @@ DEFAULT_SETTINGS = {
     # accounts: [{name, api_key, api_secret, lots, enabled}]
     "accounts": [],
 
-    "settings_version": 5,
+    "settings_version": 6,
 }
 
 
@@ -155,6 +156,11 @@ def _migrate(stored: dict) -> dict:
         # v1.6: Bank Nifty / both, max profit, breakeven - new keys come from
         # the defaults; nothing existing changes
         stored["settings_version"] = 5
+    if int(stored.get("settings_version", 1)) < 6:
+        # v2.0: no candle polling any more
+        for k in ("rest_poll_seconds", "bar_grace_seconds", "candle_settle_seconds"):
+            stored.pop(k, None)
+        stored["settings_version"] = 6
     return stored
 
 

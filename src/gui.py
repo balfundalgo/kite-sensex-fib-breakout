@@ -48,9 +48,9 @@ def fmt_pnl(x):
 
 
 class SidePanel(ctk.CTkFrame):
-    FIELDS = [("Contract", "symbol"), ("Ref O/H/L/C (REST)", "ref"), ("Day High", "day_high"),
-              ("Day Low", "day_low"), ("Last candle (REST)", "last_bar"), ("LTP (WebSocket)", "ltp"),
-              ("State", "state"), ("Prev candle", "prev_candle"), ("Entry", "entry"),
+    FIELDS = [("Contract", "symbol"), ("09:15 O/H/L/C (REST)", "ref"), ("Day High", "day_high"),
+              ("Day Low", "day_low"), ("LTP (WebSocket)", "ltp"), ("Level 1", "level1"),
+              ("State", "state"), ("Entry", "entry"),
               ("Stop-loss", "sl"), ("Target", "target"), ("Open P/L", "pnl")]
 
     def __init__(self, master, side, color):
@@ -78,7 +78,7 @@ class SidePanel(ctk.CTkFrame):
         grid.columnconfigure(1, weight=1)
         grid.columnconfigure(3, weight=1)
 
-        ctk.CTkLabel(self, text="Fibonacci levels  (trades only at 0.5 and above)",
+        ctk.CTkLabel(self, text="Fibonacci levels  (trades at 0.5 and above · 1 only if 0.5 was missed)",
                      text_color=SUB, anchor="w").pack(fill="x", padx=14, pady=(6, 2))
         wrap = tk.Frame(self, bg=CARD)
         wrap.pack(fill="both", expand=True, padx=14, pady=(0, 12))
@@ -102,11 +102,11 @@ class SidePanel(ctk.CTkFrame):
             "ltp": fmt(d.get("ltp")),
             "ref": (f"{ref.open:.2f} / {ref.high:.2f} / {ref.low:.2f} / {ref.close:.2f}"
                     if ref else "—"),
-            "day_high": fmt(d.get("day_high")),
-            "day_low": fmt(d.get("day_low")),
+            "day_high": fmt(d.get("day_high"), 0),
+            "day_low": fmt(d.get("day_low"), 0),
             "state": d.get("state") or "—",
-            "prev_candle": d.get("prev_candle") or "—",
-            "last_bar": d.get("last_bar") or "—",
+            "level1": ("—" if not d.get("levels") else
+                       "OFF (0.5 traded)" if d.get("first_level_traded") else "ON (0.5 not traded)"),
             "entry": (f"{fmt(d.get('entry'))}  @ lvl {d['pos_level']:g}"
                       if d.get("pos_level") is not None else "—"),
             "sl": fmt(d.get("sl")) + ("  BREAKEVEN" if d.get("breakeven") else ""),
@@ -118,13 +118,11 @@ class SidePanel(ctk.CTkFrame):
             self.vals[k].configure(text=v)
         pnl = d.get("pnl")
         self.vals["pnl"].configure(text_color=(OK if (pnl or 0) > 0 else WARN if (pnl or 0) < 0 else TEXT))
-        pc = d.get("prev_candle")
-        self.vals["prev_candle"].configure(
-            text_color=OK if pc == "GREEN" else WARN if pc == "RED" else AMBER if pc == "waiting" else TEXT)
+        self.vals["level1"].configure(text_color=SUB if d.get("first_level_traded") else TEXT)
         st = d.get("state") or ""
         self.badge.configure(text=f" {st} ",
-                             fg_color=(OK if st == "IN TRADE" else AMBER if st.startswith("PENDING")
-                                       else ACCENT if st == "WATCHING" else MUTED))
+                             fg_color=(OK if st == "IN TRADE" else ACCENT if st == "WATCHING"
+                                       else MUTED))
 
         levels = d.get("levels") or []
         ltp = d.get("ltp")
@@ -136,7 +134,8 @@ class SidePanel(ctk.CTkFrame):
             for lvl, p in levels:
                 if p <= ltp:
                     below = lvl
-        sig = (tuple(levels), below, lvl_in, tgt_lvl)
+        l1_off = bool(d.get("first_level_traded"))
+        sig = (tuple(levels), below, lvl_in, tgt_lvl, l1_off)
         if sig == self._levels_sig:
             return
         self._levels_sig = sig
@@ -145,6 +144,11 @@ class SidePanel(ctk.CTkFrame):
             mark, tag = "", ("trade" if lvl >= config.MIN_TRADE_LEVEL else "notrade")
             if lvl < config.MIN_TRADE_LEVEL:
                 mark = "no trade"
+            elif lvl == config.BACKUP_LEVEL:
+                if l1_off:
+                    mark, tag = "off (0.5 traded)", "notrade"
+                else:
+                    mark = "only if 0.5 missed"
             if lvl == tgt_lvl:
                 mark, tag = "TARGET", "target"
             if lvl == lvl_in:
@@ -238,7 +242,7 @@ class App(ctk.CTk):
 
         strip = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
         strip.pack(fill="x", padx=16, pady=(4, 0))
-        self.lbl_feed = ctk.CTkLabel(strip, text="WS: offline   |   REST candles: —",
+        self.lbl_feed = ctk.CTkLabel(strip, text="Prices (WebSocket): offline",
                                      text_color=SUB, anchor="w")
         self.lbl_feed.pack(side="left")
         self._paint_mode()
@@ -504,13 +508,12 @@ class App(ctk.CTk):
         field("Strikes checked per side (max)", "selection_shortlist",
               "walks strike by strike to the reference close nearest the target")
         field("Square-off (HH:MM)", "squareoff_time")
-        section("Candles (REST)  ·  WebSocket is used only for LTP")
-        field("REST poll (seconds)", "rest_poll_seconds",
-              "re-reads the whole session from 09:15 each time")
-        field("Candle settle (seconds)", "candle_settle_seconds",
-              "6 recommended: Zerodha's candle is final ~6 s after the minute; later fixes are still applied")
-        field("Candle grace (seconds)", "bar_grace_seconds",
-              "no candle for the previous minute after this -> use the last one")
+        section("Data  ·  REST once for the 09:15 candle, then WebSocket only")
+        field("Read reference candle after (seconds)", "ref_settle_seconds",
+              "Zerodha's candle is final ~6-8 s after the minute; 10 recommended")
+        field("No-price alarm (seconds)", "stall_alarm_seconds",
+              "no tick at all for this long in market hours -> alarm · 0 = off")
+        field("Keep Windows awake while running", "keep_awake", kind="bool")
         section("Orders & risk")
         field("Stop-loss (₹ below broken level)", "sl_points")
         field("Product", "product", kind="option", options=["MIS", "NRML"])
@@ -541,8 +544,7 @@ class App(ctk.CTk):
         numeric = {"premium_min", "premium_max", "premium_target", "strike_window",
                    "bn_premium_min", "bn_premium_max", "bn_premium_target", "bn_strike_window",
                    "sl_points", "sl_limit_buffer", "max_daily_loss", "max_daily_profit",
-                   "breakeven_pct",
-                   "rest_poll_seconds", "bar_grace_seconds", "candle_settle_seconds"}
+                   "breakeven_pct", "ref_settle_seconds", "stall_alarm_seconds"}
         ints = {"redirect_port", "market_protection", "selection_shortlist"}
         try:
             for key, (v, kind) in self.set_vars.items():
@@ -666,22 +668,16 @@ class App(ctk.CTk):
         color = {"TRADING": OK, "LOCKED": WARN, "HALTED": WARN, "ERROR": WARN,
                  "PROFIT DONE": ACCENT, "SQUARED OFF": ACCENT, "STOPPED": MUTED}.get(st, AMBER)
         self.lbl_status.configure(text=f" {st} ", fg_color=color, text_color="#111")
-        rest = s.get("rest")
-        if rest and rest.get("avg_lag") is not None:
-            rtxt = (f"REST candles: lag {rest['avg_lag']:.1f}s avg / {rest['max_lag']:.1f}s max"
-                    + f" · revisions {rest['revisions']}"
-                    + (f" (latest {rest['max_revision_age']:.0f}s after close)"
-                       if rest.get("max_revision_age") is not None else "")
-                    + (f" · {rest['errors']} err" if rest["errors"] else ""))
-        elif rest:
-            rtxt = "REST candles: waiting for first bar"
+        q = s.get("quiet_s")
+        last = f" · last tick {q:.0f}s ago" if q is not None else ""
+        if s.get("stalled"):
+            ftxt = (f"⚠ NO PRICES FOR {q:.0f}s (WebSocket {'connected' if s['feed'] else 'DISCONNECTED'})"
+                    " — if the market is active, check the internet / PC sleep")
         else:
-            rtxt = "REST candles: —"
-        if rest and rest.get("blind"):
-            rtxt = "REST candles: NO DATA"
+            ftxt = (f"Prices (WebSocket): {'live' if s['feed'] else 'offline'} · "
+                    f"{s['ticks']:,} ticks{last}")
         self.lbl_feed.configure(
-            text=f"WS: {'live' if s['feed'] else 'offline'} · {s['ticks']:,} ticks   |   {rtxt}",
-            text_color=(WARN if rest and rest.get("blind") else OK if s["feed"] else SUB))
+            text=ftxt, text_color=(WARN if s.get("stalled") else OK if s["feed"] else SUB))
         if st in ("STOPPED", "ERROR"):
             self.btn_start.configure(state="normal")
             self.btn_stop.configure(state="disabled")

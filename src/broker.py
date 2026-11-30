@@ -129,6 +129,7 @@ class Trade:
     exchange: str = "BFO"         # BFO (SENSEX) | NFO (BANKNIFTY)
     lot_size: int = 0
     tick: float = 0.05
+    breakeven: bool = False       # SL already moved to entry
 
     @property
     def filled(self):

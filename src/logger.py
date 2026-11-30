@@ -6,13 +6,18 @@ One app log per day plus two CSV trails:
   logs/app_YYYY-MM-DD.log     everything the engine does
   logs/trades_YYYY-MM-DD.csv  one row per strategy trade (entry -> exit)
   logs/orders_YYYY-MM-DD.csv  one row per broker order, per account
-  logs/candles_YYYY-MM-DD.csv every REST candle used (and every revision),
-                              for checking against the Kite chart
+  logs/candles_YYYY-MM-DD.csv the REST reference candles used for the levels
+
+v2.0: a CSV that is open in Excel (locked on Windows) no longer loses rows.
+Each write is retried; if the file stays locked the row goes to
+<name>_pending.csv and is moved into the real file on the next write that
+succeeds (25 Nov: 14 trades were lost with "Permission denied").
 """
 
 import csv
 import logging
 import threading
+import time
 from datetime import datetime
 
 import config
@@ -78,15 +83,63 @@ CANDLE_FIELDS = ["time", "side", "symbol", "minute", "open", "high", "low", "clo
                  "colour", "event", "lag_s", "previous"]
 
 
-def _append(prefix: str, fields: list, row: dict) -> None:
+_locked_warned = set()
+
+
+def _write_rows(path, fields: list, rows: list) -> None:
+    new = not path.exists() or path.stat().st_size == 0
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        if new:
+            w.writeheader()
+        for r in rows:
+            w.writerow(r)
+
+
+def _read_rows(path) -> list:
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+    except FileNotFoundError:
+        return []
+
+
+def _append(prefix: str, fields: list, row: dict, attempts: int = 3,
+            pause: float = 0.25) -> None:
     path = config.LOG_DIR / f"{prefix}_{_today()}.csv"
+    pending = config.LOG_DIR / f"{prefix}_{_today()}_pending.csv"
     with _csv_lock:
-        new = not path.exists()
-        with open(path, "a", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
-            if new:
-                w.writeheader()
-            w.writerow(row)
+        if path.name in _locked_warned:
+            attempts = 1          # known to be locked: one quick try, no waiting on the tick path
+        for i in range(attempts):
+            try:
+                rows = _read_rows(pending) + [row]
+                _write_rows(path, fields, rows)
+            except PermissionError:
+                if i + 1 < attempts:
+                    time.sleep(pause)
+                continue
+            except OSError as e:
+                logger.error("%s: write failed: %s", path.name, e)
+                break
+            if len(rows) > 1:
+                try:
+                    pending.unlink()
+                except OSError:
+                    # cannot remove it: empty it so its rows are not written twice
+                    open(pending, "w").close()
+                logger.info("%s: %d held row(s) written now that the file is free",
+                            path.name, len(rows) - 1)
+                _locked_warned.discard(path.name)
+            return
+        try:
+            _write_rows(pending, fields, [row])
+            if path.name not in _locked_warned:
+                _locked_warned.add(path.name)
+                logger.warning("%s is open in another program (Excel?). Rows are kept in %s "
+                               "and moved in when it is closed.", path.name, pending.name)
+        except OSError as e:
+            logger.error("%s: could not save the row anywhere: %s  ROW: %s", path.name, e, row)
 
 
 def trade_row(row: dict) -> None:
