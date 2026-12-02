@@ -15,7 +15,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 APP_NAME = "SENSEX Fib Breakout"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 BROKER = "Zerodha"
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -87,7 +87,8 @@ DEFAULT_SETTINGS = {
     # contract selection
     "premium_min": 400.0,
     "premium_max": 600.0,
-    "premium_target": 500.0,         # pick the premium closest to this
+    "premium_target": 500.0,         # v2.1: the 09:15 candle's HIGH must be in [min, max];
+                                     # the HIGH closest to this wins
     "strike_window": 4000,           # +/- points around spot to scan
     "selection_shortlist": 20,       # most strikes per side whose 09:15 candle is read while
                                      # walking to the one nearest 500

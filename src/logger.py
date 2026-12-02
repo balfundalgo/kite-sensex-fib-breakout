@@ -142,6 +142,31 @@ def _append(prefix: str, fields: list, row: dict, attempts: int = 3,
             logger.error("%s: could not save the row anywhere: %s  ROW: %s", path.name, e, row)
 
 
+def flush_pending() -> None:
+    """At start-up: move rows held in *_pending.csv (file was open in Excel
+    last time) into the real files, if they are free now."""
+    today = _today()
+    for prefix, fields in (("trades", TRADE_FIELDS), ("orders", ORDER_FIELDS),
+                           ("candles", CANDLE_FIELDS)):
+        path = config.LOG_DIR / f"{prefix}_{today}.csv"
+        pending = config.LOG_DIR / f"{prefix}_{today}_pending.csv"
+        with _csv_lock:
+            rows = _read_rows(pending)
+            if not rows:
+                continue
+            try:
+                _write_rows(path, fields, rows)
+            except OSError:
+                logger.warning("%s still open in another program; %d row(s) stay in %s",
+                               path.name, len(rows), pending.name)
+                continue
+            try:
+                pending.unlink()
+            except OSError:
+                open(pending, "w").close()
+            logger.info("%s: %d held row(s) moved in from %s", path.name, len(rows), pending.name)
+
+
 def trade_row(row: dict) -> None:
     row.setdefault("date", _today())
     _append("trades", TRADE_FIELDS, row)

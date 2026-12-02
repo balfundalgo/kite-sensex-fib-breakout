@@ -276,7 +276,7 @@ check("v1.6 settings.json: user values kept", mig["index"] == "BOTH" and mig["br
       and mig["max_daily_profit"] == 25000.0 and mig["settings_version"] == 6)
 check("new defaults: ref settle 10 s, alarm 30 s, keep awake",
       dflt["ref_settle_seconds"] == 10.0 and dflt["stall_alarm_seconds"] == 30.0 and dflt["keep_awake"])
-check("version 2.0.0", config.APP_VERSION == "2.0.0")
+check("version 2.1.0", config.APP_VERSION == "2.1.0")
 
 
 # ================================================================ router (paper, per index)
@@ -496,6 +496,115 @@ E5._on_ticks([{"instrument_token": 111, "last_price": 532.0}])   # +26 x 40 = 10
 E5._risk_check()
 check("max profit: squared off and locked", E5.profit_locked and s5.trade is None)
 config.SETTINGS["max_daily_profit"] = 0
+
+# ================================================================ v2.1: selection on the 09:15 HIGH
+# 2 Dec: SENSEX CE with 09:15 O 1110.95 H 1110.95 C 514.80 was chosen on its close.
+class _LtpKite:
+    def __init__(self, px):
+        self.px = px
+
+    def ltp(self, names):
+        return {n: {"last_price": self.px[n]} for n in names if n in self.px}
+
+
+E8, IX8 = make_engine()
+IX8.ref_start = datetime(2026, 12, 2, 9, 15)
+strikes = [85000, 85100, 85200, 85300, 85400]
+ohlc = {85000: (1110.95, 1110.95, 505.00, 514.80),   # high way above 600
+        85100: (560.00, 640.00, 420.00, 455.00),     # high above 600
+        85200: (470.00, 590.00, 360.00, 400.00),     # high 590
+        85300: (380.00, 515.00, 300.00, 330.00),     # high 515 -> closest to 500
+        85400: (300.00, 430.00, 240.00, 260.00)}
+IX8.cand = {}
+for k in strikes:
+    IX8.cand[k] = {"instrument_token": k, "tradingsymbol": f"SENSEX26DEC{k}CE",
+                   "instrument_type": "CE", "strike": k}
+E8.data = type("D", (), {})()
+E8.data.kite = _LtpKite({f"BFO:SENSEX26DEC{k}CE": ohlc[k][3] for k in strikes})
+E8._ref_candle = lambda tok, start: Candle(start, *ohlc[tok])
+real_sleep = eng_mod.time.sleep
+eng_mod.time.sleep = lambda s: None
+pick8 = E8._select_side(IX8, "CE")
+eng_mod.time.sleep = real_sleep
+check("strike chosen on the 09:15 HIGH (515), not the close (514.80 at 1111 high)",
+      pick8 and pick8[0]["strike"] == 85300 and pick8[1].high == 515.0)
+ohlc[85300] = (380.00, 615.00, 300.00, 330.00)
+ohlc[85400] = (300.00, 399.00, 240.00, 260.00)
+ohlc[85200] = (470.00, 601.00, 360.00, 400.00)
+eng_mod.time.sleep = lambda s: None
+check("no 09:15 HIGH inside 400-600 -> nothing chosen", E8._select_side(IX8, "CE") is None)
+eng_mod.time.sleep = real_sleep
+
+# ================================================================ v2.1: restart keeps the morning candle
+E9, IX9 = make_engine()                     # morning: 09:15 O 400 H 550 L 460 C 500
+st9 = E9._state()
+check("state saves the 09:15 candle", st9["sides"]["SENSEX CE"]["ref"] ==
+      {"minute": "09:15", "open": 400.0, "high": 550.0, "low": 460.0, "close": 500.0})
+E10 = eng_mod.Engine()
+IX10 = E10.indices["SENSEX"]
+IX10.ref_start = datetime(2026, 12, 1, 9, 15)
+IX10.by_symbol = {"SENSEX26DEC83700CE": {"tradingsymbol": "SENSEX26DEC83700CE",
+                                         "instrument_token": 111}}
+E10._saved = st9
+refs = E10._saved_refs(IX10)
+check("restart: morning candle and contract reused from the state file",
+      list(refs) == ["CE"] and refs["CE"][0]["instrument_token"] == 111
+      and refs["CE"][1].low == 460.0 and refs["CE"][1].high == 550.0)
+E10._saved = None
+refs = E10._saved_refs(IX10)
+check("restart without a state file: morning candle from the candles CSV",
+      list(refs) == ["CE"] and refs["CE"][1].low == 460.0 and refs["CE"][1].close == 500.0)
+IX10.lot_size, IX10.tick_size = 20, 0.05
+sd10 = E10.sides["SENSEX CE"]
+n_ref = sum(1 for r in logmod._read_rows(next(p for p in config.LOG_DIR.glob("candles_*.csv")
+                                              if "_pending" not in p.name))
+            if r.get("event") == "REFERENCE")
+E10._setup_side(sd10, IX10, refs["CE"][0], refs["CE"][1], saved=True)
+n_ref2 = sum(1 for r in logmod._read_rows(next(p for p in config.LOG_DIR.glob("candles_*.csv")
+                                               if "_pending" not in p.name))
+             if r.get("event") == "REFERENCE")
+check("restart: same levels as the morning", sd10.day_high == 573.0 and sd10.day_low == 438.0)
+check("restart: no second REFERENCE row", n_ref2 == n_ref)
+IX10.by_symbol = {}
+check("saved contract missing from instruments -> choose again", E10._saved_refs(IX10) == {})
+
+# ================================================================ v2.1: state file durability
+p = config.LOG_DIR / "state_dur.json"
+recovery.save_state({"n": 1}, p)
+recovery.save_state({"n": 2}, p)
+check("previous good copy kept as .bak", json.loads((config.LOG_DIR / "state_dur.json.bak")
+                                                   .read_text())["n"] == 1)
+p.write_text("", encoding="utf-8")                      # what the 2 Dec crash left
+check("empty state file -> backup used", recovery.load_state(p) == {"n": 1})
+recovery.save_state({"n": 3}, p)
+check("an empty file is never rotated over the good backup",
+      json.loads((config.LOG_DIR / "state_dur.json.bak").read_text())["n"] == 1
+      and recovery.load_state(p) == {"n": 3})
+
+for f in list(config.LOG_DIR.glob("state_20*.json*")):
+    f.unlink()
+csv_trades = [r for r in logmod._read_rows(next(p for p in config.LOG_DIR.glob("trades_*.csv")
+                                                if "_pending" not in p.name))
+              if r.get("mode") in ("", None, "PAPER")]
+E11, IX11 = make_engine()
+E11._load_saved_state()
+check("no state file at all: closed trades rebuilt from the trades CSV",
+      len(E11.trades) == len(csv_trades) and all(t.status == "CLOSED" for t in E11.trades))
+check("rebuilt P/L matches the CSV",
+      near(E11.day_pnl()[0], sum(float(r["pnl"] or 0) for r in csv_trades
+                                 if r.get("entry_price") and r.get("exit_price"))))
+E11._restore(IX11)
+check("rebuilt: 0.5 traded today -> level 1 stays off",
+      not E11.sides["SENSEX CE"].strategy.tradable(1.0))
+
+# ================================================================ v2.1: held rows moved in at start-up
+today = logmod._today()
+pend = config.LOG_DIR / f"orders_{today}_pending.csv"
+logmod._write_rows(pend, logmod.ORDER_FIELDS, [{"symbol": "HELD1"}, {"symbol": "HELD2"}])
+logmod.flush_pending()
+orows = logmod._read_rows(config.LOG_DIR / f"orders_{today}.csv")
+check("start-up: held rows moved into the orders CSV",
+      [r["symbol"] for r in orows][-2:] == ["HELD1", "HELD2"] and not pend.exists())
 broker.SESSIONS.clear()
 
 print(f"\n{PASSED} passed, {FAILED} failed")

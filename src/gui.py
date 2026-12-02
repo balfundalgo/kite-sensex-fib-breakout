@@ -493,20 +493,20 @@ class App(ctk.CTk):
         field("Index", "index", "BOTH trades SENSEX and Bank Nifty side by side",
               kind="option", options=config.INDEX_CHOICES)
         section("SENSEX contract selection (BFO)")
-        field("Premium min (₹)", "premium_min")
-        field("Premium max (₹)", "premium_max")
-        field("Pick premium closest to (₹)", "premium_target", "reference candle close is compared")
+        field("09:15 High min (₹)", "premium_min")
+        field("09:15 High max (₹)", "premium_max")
+        field("Pick 09:15 High closest to (₹)", "premium_target", "the 09:15 candle's HIGH is compared")
         field("Strike window (± points from spot)", "strike_window")
         field("Reference candle (HH:MM)", "ref_candle_time", "1-minute candle")
         section("Bank Nifty contract selection (NFO)")
-        field("Premium min (₹)", "bn_premium_min")
-        field("Premium max (₹)", "bn_premium_max")
-        field("Pick premium closest to (₹)", "bn_premium_target", "reference candle close is compared")
+        field("09:15 High min (₹)", "bn_premium_min")
+        field("09:15 High max (₹)", "bn_premium_max")
+        field("Pick 09:15 High closest to (₹)", "bn_premium_target", "the 09:15 candle's HIGH is compared")
         field("Strike window (± points from spot)", "bn_strike_window")
         field("Reference candle (HH:MM)", "bn_ref_candle_time", "1-minute candle")
         section("Both indices")
         field("Strikes checked per side (max)", "selection_shortlist",
-              "walks strike by strike to the reference close nearest the target")
+              "walks strike by strike to the 09:15 high nearest the target")
         field("Square-off (HH:MM)", "squareoff_time")
         section("Data  ·  REST once for the 09:15 candle, then WebSocket only")
         field("Read reference candle after (seconds)", "ref_settle_seconds",
@@ -560,10 +560,10 @@ class App(ctk.CTk):
             messagebox.showerror("Settings", f"Invalid value: {e}")
             return
         if new["premium_min"] >= new["premium_max"]:
-            messagebox.showerror("Settings", "SENSEX premium min must be below premium max")
+            messagebox.showerror("Settings", "SENSEX 09:15 High min must be below max")
             return
         if new["bn_premium_min"] >= new["bn_premium_max"]:
-            messagebox.showerror("Settings", "Bank Nifty premium min must be below premium max")
+            messagebox.showerror("Settings", "Bank Nifty 09:15 High min must be below max")
             return
         if not 0 <= new["breakeven_pct"] < 100:
             messagebox.showerror("Settings", "Breakeven % must be from 0 (off) to below 100")

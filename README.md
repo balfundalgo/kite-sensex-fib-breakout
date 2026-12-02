@@ -4,12 +4,12 @@ SENSEX options breakout + Fibonacci strategy on the Zerodha Kite Connect API.
 Implements *SENSEX & BANK NIFTY Automated Options Breakout + Fibonacci Strategy — UPDATED*
 SENSEX, Bank Nifty or both.
 
-## The day (v2.0)
+## The day (v2.1)
 
 | Time | What happens |
 |---|---|
 | before 09:16 | Login, load instruments (SENSEX: BFO, Bank Nifty: NFO), nearest expiry, candidate strikes |
-| 09:16:10 | Read the 09:15 candle of the strikes from REST (**the only REST candle read of the day**), pick one CE and one PE whose 09:15 close is in ₹400–₹600, closest to ₹500 |
+| 09:16:10 | Read the 09:15 candle of the strikes from REST (**the only REST candle read of the day**), pick one CE and one PE whose 09:15 **High** is in ₹400–₹600, closest to ₹500. A restart the same day reuses this candle and these contracts |
 | levels | Day High = H + √H, Day Low = L − √L, decimals cut off (550 → 573, 460 → 438). Levels 0, 0.5, 1, 1.618, 2.618 … 10.618 from Day Low (0) to Day High (1) |
 | trading | WebSocket only. BUY the moment a tick crosses UP through a level ≥ 0.5. No candle check. Price already above a level must come back below and cross again |
 | level 1 | Traded only if no 0.5 trade was taken that day. Once 0.5 is traded, level 1 is off for the day and a 0.5 trade targets 1.618 |
@@ -19,9 +19,10 @@ SENSEX, Bank Nifty or both.
 
 CE and PE are fully independent. No trade below 0.5, no trade on downward breaks.
 
-## Restart safety and feed watchdog (v2.0)
+## Restart safety and feed watchdog (v2.1)
 
-* `logs/state_YYYY-MM-DD.json` is rewritten every 2 s: every trade of the day, the
+* `logs/state_YYYY-MM-DD.json` is rewritten every 2 s (forced to disk, previous copy kept
+  as `.bak`; if both are lost, closed trades are rebuilt from the trades CSV): every trade of the day, the
   "0.5 traded" flag per contract, and the loss / profit locks. After a restart (or
   Stop → Start) the same day, open trades are managed again and the day's P/L carries on.
 * LIVE: on start the saved trades are checked against Zerodha's positions and orders.
@@ -32,8 +33,12 @@ CE and PE are fully independent. No trade below 0.5, no trade on downward breaks
   restart from the first new price, so a jump across a level during the outage is not
   bought. A merely quiet market only raises the alarm. Windows is kept awake while the
   engine runs.
+* The 09:15 candle and the chosen contracts are saved too. A restart the same day uses
+  them again (from the state file, else the candles CSV) and does **not** read the
+  09:15 candle again, so the levels stay the same all day even if Zerodha corrects
+  that candle later.
 * A CSV that is open in Excel no longer loses rows: they wait in `<name>_pending.csv`
-  and are moved in once the file is closed.
+  and are moved in once the file is closed (or at the next start-up).
 
 ## Index, profit target, breakeven (v1.6)
 

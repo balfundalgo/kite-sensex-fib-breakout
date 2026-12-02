@@ -7,7 +7,8 @@ The daily flow, for SENSEX, BANK NIFTY or both (setting "index").
                 nearest expiry, spot, candidate strikes
   ref + 10 s -> per index: read the reference (09:15) candle of the strikes
                 from REST - the ONLY REST candle read of the day - and pick
-                the CE / PE whose close is in range and closest to the target
+                the CE / PE whose 09:15 HIGH is in range (400-600) and closest
+                to the target (500)
   levels     -> Day High = H + sqrt H, Day Low = L - sqrt L (decimals cut),
                 Fib levels 0 .. 10.618
   trading    -> WebSocket LTP only: crosses, SL, target, breakeven, P/L
@@ -17,6 +18,16 @@ The daily flow, for SENSEX, BANK NIFTY or both (setting "index").
 Every contract is a "side", keyed "SENSEX CE", "SENSEX PE", "BANKNIFTY CE",
 "BANKNIFTY PE". Each is fully independent; P/L, loss lock and profit target
 cover all of them together, across all accounts.
+
+v2.1
+  * Strike choice on the 09:15 candle's HIGH (was its close). 2 Dec: a CE
+    with high 1111 / close 514.80 was chosen.
+  * A restart the same day reuses the morning's 09:15 candle and contracts
+    (state file, else the candles CSV) instead of reading the candle again,
+    so the levels never change during the day.
+  * State file forced to disk with a .bak copy; if both are lost, closed
+    trades are rebuilt from the trades CSV. Held *_pending.csv rows are moved
+    in at start-up.
 
 v2.0
   * No candle polling and no candle-colour check: a tick crossing a level
@@ -45,9 +56,9 @@ import broker
 import config
 import recovery
 from broker import Leg, OrderRouter, Trade
-from logger import candle_row, logger, trade_row
+from logger import candle_row, flush_pending, logger, trade_row
 from restfeed import fetch_minute
-from strategy import (Position, SideStrategy, day_high, day_low, fib_prices,
+from strategy import (Candle, Position, SideStrategy, day_high, day_low, fib_prices,
                       pick_contract, walk_to_target)
 
 SIDES = ("CE", "PE")
@@ -93,7 +104,8 @@ class IndexData:
         self.lot_size = 0
         self.tick_size = 0.05
         self.spot = None
-        self.cand = {}               # token -> instrument row
+        self.cand = {}               # token -> instrument row (strike window)
+        self.by_symbol = {}          # tradingsymbol -> instrument row (whole expiry)
         self.ref_start = None        # reference candle minute (naive IST)
         self.selected = False
 
@@ -216,6 +228,7 @@ class Engine:
                         f"SL to entry at {be:g}% of the way to target" if be > 0 else "off",
                         f"{mp:,.0f}" if mp > 0 else "off", f"{ml:,.0f}" if ml > 0 else "off")
 
+            flush_pending()
             self._load_saved_state()
 
             for ix in self.indices.values():
@@ -236,6 +249,19 @@ class Engine:
 
             # each index starts trading as soon as its own reference candle is in
             for ix in sorted(self.indices.values(), key=lambda x: x.ref_start):
+                saved = self._saved_refs(ix)
+                # restart the same day: the morning's 09:15 candle and contracts
+                for side, (row, ref) in saved.items():
+                    self._setup_side(self.sides[f"{ix.name} {side}"], ix, row, ref, saved=True)
+                todo = [side for side in SIDES if side not in saved]
+                if not todo:
+                    ix.selected = True
+                    self._restore(ix)
+                    self._subscribe([sd.token for sd in self.sides.values()
+                                     if sd.index == ix.name and sd.token])
+                    self._last_loop = None
+                    self._set_status("TRADING")
+                    continue
                 ready = ix.ref_start + timedelta(minutes=1, seconds=settle)
                 if _naive_now() < ready:
                     if not self._sub_tokens:
@@ -247,14 +273,14 @@ class Engine:
                     return
                 if not self._sub_tokens:
                     self._set_status("SELECTING")
-                picked = 0
-                for side in SIDES:
+                picked = len(saved)
+                for side in todo:
                     pick = self._select_side(ix, side)
                     if pick:
                         self._setup_side(self.sides[f"{ix.name} {side}"], ix, *pick)
                         picked += 1
                 if not picked:
-                    logger.error("%s: no CE or PE with a %s close inside the premium range; "
+                    logger.error("%s: no CE or PE with a %s HIGH inside the premium range; "
                                  "%s is not traded today", ix.label,
                                  ix.ref_start.strftime("%H:%M"), ix.label)
                     continue
@@ -324,6 +350,7 @@ class Engine:
             raise RuntimeError(f"No {ix.inst_name} option expiries found on {ix.exchange}")
         ix.expiry = expiries[0]
         rows = [r for r in rows if r["expiry"] == ix.expiry]
+        ix.by_symbol = {r["tradingsymbol"]: r for r in rows}
         ix.lot_size = int(rows[0]["lot_size"])
         ix.tick_size = float(rows[0].get("tick_size") or 0.05)
 
@@ -351,10 +378,12 @@ class Engine:
 
     def _select_side(self, ix: IndexData, side):
         """
-        Choose on the reference-candle close, read from REST. Start at the
-        strike whose current LTP is nearest the target and walk strike by
-        strike until the close crosses the target (walk_to_target), so a late
-        start finds the same contract as an on-time start.
+        Choose on the reference candle's HIGH, read from REST: the high must
+        be inside [premium_min, premium_max] (400-600) and the closest to
+        premium_target (500) wins. Start at the strike whose current LTP is
+        nearest the target and walk strike by strike until the high crosses
+        the target (walk_to_target), so a late start finds the same contract
+        as an on-time start.
         """
         kite = self.data.kite
         key = f"{ix.name} {side}"
@@ -385,7 +414,7 @@ class Engine:
                 time.sleep(0.35)                      # historical API: ~3 requests / second
                 if c:
                     got[i] = (r, c)
-                    return c.close
+                    return c.high
                 time.sleep(1.0)
             logger.warning("%s: no %s candle for %s", key, ix.ref_start.strftime("%H:%M"),
                            r["tradingsymbol"])
@@ -394,20 +423,22 @@ class Engine:
         walk_to_target(len(rows), start, close_at, target, cheaper,
                        max_fetch=int(self.s.get("selection_shortlist", 20)))
 
-        cands = [{"premium": c.close, "row": r, "candle": c} for r, c in got.values()]
+        cands = [{"premium": c.high, "row": r, "candle": c} for r, c in got.values()]
         for x in sorted(cands, key=lambda x: abs(x["premium"] - target)):
-            logger.info("  %s %-26s %s close %.2f", key, x["row"]["tradingsymbol"],
-                        ix.ref_start.strftime("%H:%M"), x["premium"])
+            c = x["candle"]
+            logger.info("  %s %-26s %s high %.2f  (O %.2f L %.2f C %.2f)", key,
+                        x["row"]["tradingsymbol"], ix.ref_start.strftime("%H:%M"),
+                        c.high, c.open, c.low, c.close)
         pick = pick_contract(cands, lo, hi, target)
         if not pick:
-            logger.warning("%s: no contract with %s close in %.0f-%.0f",
+            logger.warning("%s: no contract with a %s HIGH in %.0f-%.0f",
                            key, ix.ref_start.strftime("%H:%M"), lo, hi)
             return None
-        logger.info("%s selected: %s (REST %s close %.2f)", key, pick["row"]["tradingsymbol"],
+        logger.info("%s selected: %s (REST %s high %.2f)", key, pick["row"]["tradingsymbol"],
                     ix.ref_start.strftime("%H:%M"), pick["premium"])
         return pick["row"], pick["candle"]
 
-    def _setup_side(self, sd, ix, row, ref):
+    def _setup_side(self, sd, ix, row, ref, saved=False):
         sd.symbol = row["tradingsymbol"]
         sd.token = row["instrument_token"]
         sd.lot_size = ix.lot_size
@@ -417,11 +448,14 @@ class Engine:
         sd.day_low = day_low(ref.low)
         sd.levels = fib_prices(sd.day_high, sd.day_low)
         sd.strategy = SideStrategy(sd.key, sd.levels, float(self.s["sl_points"]), sd.tick_size)
-        logger.info("%s %s | %s O %.2f H %.2f L %.2f C %.2f | Day High %.0f Day Low %.0f",
+        logger.info("%s %s | %s O %.2f H %.2f L %.2f C %.2f | Day High %.0f Day Low %.0f%s",
                     sd.key, sd.symbol, ref.minute.strftime("%H:%M"), ref.open, ref.high,
-                    ref.low, ref.close, sd.day_high, sd.day_low)
+                    ref.low, ref.close, sd.day_high, sd.day_low,
+                    "  (this morning's candle, kept for the whole day)" if saved else "")
         logger.info("%s levels: %s", sd.key,
                     "  ".join(f"{lvl:g}={p:.2f}" for lvl, p in sd.levels))
+        if saved:
+            return
         candle_row({
             "side": sd.key, "symbol": sd.symbol, "minute": ref.minute.strftime("%H:%M"),
             "open": f"{ref.open:.2f}", "high": f"{ref.high:.2f}", "low": f"{ref.low:.2f}",
@@ -432,9 +466,53 @@ class Engine:
     # ==================================================================
     # restart safety
     # ==================================================================
+    def _saved_refs(self, ix: IndexData) -> dict:
+        """The 09:15 candle and contract chosen earlier today for this index,
+        from the state file, else from the candles CSV. {side: (row, Candle)}"""
+        sides = (self._saved or {}).get("sides", {})
+        found = {}
+        for side in SIDES:
+            key = f"{ix.name} {side}"
+            info = sides.get(key) or {}
+            ref = info.get("ref")
+            if ref:
+                found[side] = (info.get("symbol"), ref)
+        if not found:
+            csv_refs = recovery.refs_from_csv()
+            for side in SIDES:
+                r = csv_refs.get(f"{ix.name} {side}")
+                if r:
+                    found[side] = (r["symbol"], r)
+        out = {}
+        for side, (symbol, ref) in found.items():
+            row = ix.by_symbol.get(symbol)
+            if row is None:
+                logger.warning("%s %s: saved contract %s not in today's instruments - "
+                               "choosing again", ix.label, side, symbol)
+                return {}
+            hh, mm = str(ref.get("minute", "09:15")).split(":")[:2]
+            minute = ix.ref_start.replace(hour=int(hh), minute=int(mm))
+            out[side] = (row, Candle(minute, float(ref["open"]), float(ref["high"]),
+                                     float(ref["low"]), float(ref["close"])))
+        if out:
+            logger.info("%s: restart - using the 09:15 candle and contracts chosen earlier "
+                        "today (%s); the candle is not read again", ix.label,
+                        ", ".join(row["tradingsymbol"] for row, _ in out.values()))
+        return out
+
     def _load_saved_state(self):
         st = recovery.load_state()
         if not st:
+            closed = recovery.trades_from_csv(self.s["mode"])
+            if closed:
+                self._saved = {"rebuilt": True, "trades": [], "sides": {}}
+                with self.lock:
+                    self.trades.extend(closed)
+                    self.trade_seq = len(closed)
+                logger.warning("No usable state file: rebuilt %d closed trade(s) from the "
+                               "trades CSV, realised P/L %+.2f. Open trades from before "
+                               "the restart could not be recovered - check positions.",
+                               len(closed), sum(t.pnl(None) for t in closed))
             return
         if st.get("mode") != self.s["mode"]:
             logger.warning("Today's saved state is from %s mode; running %s - not restored",
@@ -463,6 +541,8 @@ class Engine:
                 continue
             info = saved_sides.get(sd.key, {})
             flag = info.get("symbol") == sd.symbol and bool(info.get("first_level_traded"))
+            flag = flag or any(t.side == sd.key and t.symbol == sd.symbol
+                               and t.level == config.FIRST_LEVEL for t in self.trades)
             trade = None
             for d in open_saved:
                 if d.get("side") == sd.key and d.get("symbol") == sd.symbol:
@@ -586,7 +666,11 @@ class Engine:
                 "profit_locked": self.profit_locked,
                 "sides": {k: {"symbol": sd.symbol,
                               "first_level_traded": bool(sd.strategy and
-                                                         sd.strategy.first_level_traded)}
+                                                         sd.strategy.first_level_traded),
+                              "ref": ({"minute": sd.ref.minute.strftime("%H:%M"),
+                                       "open": sd.ref.open, "high": sd.ref.high,
+                                       "low": sd.ref.low, "close": sd.ref.close}
+                                      if sd.ref else None)}
                           for k, sd in self.sides.items() if sd.symbol},
                 "trades": [recovery.trade_to_dict(t) for t in self.trades],
             }
